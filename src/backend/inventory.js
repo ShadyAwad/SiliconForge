@@ -1,4 +1,7 @@
-import { withClient } from './db/pool.js';
+import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { validateProductCompatibility } from './compatibility.js';
+import { pool, withClient } from './db/pool.js';
 
 function normalizeCartItems(cartItems) {
   const quantitiesByProduct = new Map();
@@ -159,4 +162,134 @@ export async function reserveInventory(userId, cartItems) {
       throw error;
     }
   });
+}
+
+function sendJson(response, statusCode, payload) {
+  const body = JSON.stringify(payload);
+
+  response.writeHead(statusCode, {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body)
+  });
+  response.end(body);
+}
+
+async function readJsonBody(request) {
+  const chunks = [];
+
+  for await (const chunk of request) {
+    chunks.push(chunk);
+  }
+
+  const rawBody = Buffer.concat(chunks).toString('utf8');
+  return rawBody ? JSON.parse(rawBody) : {};
+}
+
+async function listProducts() {
+  const { rows } = await pool.query(`
+    SELECT
+      id,
+      sku,
+      name,
+      component_type,
+      stock_on_hand,
+      reserved_stock,
+      price_cents,
+      created_at,
+      updated_at
+    FROM products
+    ORDER BY created_at DESC, name ASC
+    LIMIT 100
+  `);
+
+  return rows;
+}
+
+async function handleApiRequest(request, response) {
+  const url = new URL(request.url, 'http://localhost');
+
+  if (request.method === 'OPTIONS') {
+    response.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type'
+    });
+    response.end();
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/health') {
+    await pool.query('SELECT 1');
+    sendJson(response, 200, {
+      ok: true,
+      database: 'connected',
+      service: 'inventory'
+    });
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/products') {
+    const products = await listProducts();
+    sendJson(response, 200, { products });
+    return;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/reservations') {
+    const body = await readJsonBody(request);
+    const reservation = await reserveInventory(body.userId, body.cartItems ?? []);
+    sendJson(response, 201, reservation);
+    return;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/compatibility') {
+    const body = await readJsonBody(request);
+    const result = await validateProductCompatibility(
+      body.cartProductIds ?? [],
+      body.requestedProductId
+    );
+    sendJson(response, 200, result);
+    return;
+  }
+
+  sendJson(response, 404, { error: 'Not found' });
+}
+
+export function createInventoryServer() {
+  return createServer(async (request, response) => {
+    try {
+      await handleApiRequest(request, response);
+    } catch (error) {
+      const statusCode = error instanceof SyntaxError ? 400 : 500;
+      sendJson(response, statusCode, {
+        error: error.message || 'Inventory server error'
+      });
+    }
+  });
+}
+
+function isMainModule() {
+  return process.argv[1] === fileURLToPath(import.meta.url);
+}
+
+if (isMainModule()) {
+  const port = Number.parseInt(process.env.PORT ?? '3001', 10);
+  const host = process.env.HOST ?? '127.0.0.1';
+  const server = createInventoryServer();
+
+  server.listen(port, host, () => {
+    console.log(`Inventory API listening at http://${host}:${port}`);
+  });
+
+  const shutdown = async () => {
+    server.close(async () => {
+      await pool.end();
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
